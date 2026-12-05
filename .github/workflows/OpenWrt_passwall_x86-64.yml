@@ -1,0 +1,780 @@
+name: OpenWrt_passwall_x86-64
+
+# ============================================================
+# 纯「科学上网」固件：只装 passwall / passwall2 两套代理面板，
+# 其余与翻墙无关的 LuCI 应用（lucky、frps、ddns、upnp、openlist2、
+# rtp2httpd、wol、netbird、miniupnpd）全部反选。
+#
+# 本文件刻意 **不含任何内核版本号**：
+#   1) 编译前：解析 openwrt/target/linux/x86/Makefile 的 KERNEL_PATCHVER
+#   2) 编译后：读取真实产出的 kernel_<版本>-*.ipk 文件名
+#   3) 两者交叉校验，不一致直接报错
+# 上游把 6.18 换成 6.20 时，本文件与文件名都 **不需要改动**。
+#
+# ---------- 与 OpenWrt_open-vm-tools_x86-64.yml 的关系 ----------
+# 两份工作流**长期并存**，各发各的 Release，互不干扰：
+#   · 本文件  → Tag v<series>-Passwall，产物名 openwrt-<内核>-x86-64-passwall-*
+#   · 另一份  → Tag v<series>-Latest
+# 两者的 Tag / 资产名完全分开，所以 upload 的 overwrite 与 Prune stale assets
+# 都不会碰到对方的产物（同名 Tag + 互相清理会把对方删光，这是必须隔离的原因）。
+# 定时频率：本文件每 6 小时（23 */6 * * *），另一份每 2 小时（17 */2 * * *）。
+# 频率是用户指定值，改动前请确认；两份并存时 runner 压力因此小很多。
+# 分钟位（23 / 17）刻意避开整点：GitHub 整点是高负载时段，整点 tick 会被大量丢弃
+# （本仓库实测 0 * * * * 每天 24 个 tick 只兑现 3~4 次）。改分钟位不影响频率。
+#
+# ---------- feeds 策略：small 优先 ----------
+# 用户要求"用 small 的源，它经常更新"。做法是把 small 插到 feeds.conf 的
+# **第 1 行**：scripts/feeds 的 lookup_src 按行序取第一个命中，且同名源包
+# 只装一次，所以 small 里的 xray-core / sing-box / chinadns-ng / geoview
+# 会天然盖过 packages 的同名包。**因此不需要**旧版那句
+# `rm -rf feeds/packages/net/{xray*,v2ray*,sing*,...}`（不可逆且会删空目录）。
+# small 没有的包（smartdns / haproxy / lyaml / unzip / dnsmasq / resolveip）
+# 自动回退到 packages 或 lede 主仓库 —— 已逐个实测确认。
+# ============================================================
+
+on:
+  push:
+    branches: [ master ]
+  schedule:
+    # 频率：每 6 小时一次（用户明确要求，勿改成每天一次）。
+    # 分钟位：**23**，刻意避开 0。
+    #
+    # 为什么必须避开整点（这不是洁癖，是实测）：
+    #   GitHub 官方文档明说 on.schedule 是「尽力而为」，整点是高负载时段，
+    #   「排队任务可能被直接丢弃」。本仓库实测：0 * * * * 每天 24 个 tick
+    #   只兑现 3~4 次（≈15%）；而本文件此前用 '0 */6 * * *' 时，
+    #   12-05 当天 6 小时档只兑现 1 次（00:39Z，还晚点 39 分钟），
+    #   同日的 06:00Z 那一档**整档消失，一次运行记录都没有**。
+    #   ⇒ 整点 tick 被丢弃不是偶发，是常态。改分钟位不改变「每 6 小时」这个频率，
+    #     只是把触发点从高负载的整点挪开。
+    # 为什么是 23 而不是别的：避开 0/5/10… 这类常见整点偏移；
+    #   也与姊妹工作流的 17（'17 */2 * * *'）错开，减少同仓库同时排队。
+    # 注意：即便写 23，实际触发时间仍会漂移（实测可晚 39~46 分钟），
+    #   这是平台调度延迟，不是 cron 写错 —— 排障时别先怀疑这一行。
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  # 并发隔离 + 不打断正在跑的编译。
+  #
+  # group 为什么带工作流名：本仓库有两份固件工作流（本文件与
+  # OpenWrt_open-vm-tools_x86-64.yml）都挂 on.push: master。
+  # 若不把工作流名放进 group，两者 group 相同 → 一次 push 会互相排队甚至互相取消。
+  # 带上 github.workflow 后各自独立，一次 push 两个固件并行编译、互不阻塞。
+  #
+  # cancel-in-progress 为什么是 false：本工作流周期是 6 小时，
+  # 而实测单次编译约 108~112 分钟 —— 编译本身远小于 6 小时，同期不会撞车。
+  # 真正要防的是「push 与定时挤在一起」：一次 push 已经排上队，
+  # 若 cancel-in-progress 为 true，新触发会砍掉正在跑的那次，
+  # 结果是 push 频率高的时候永远编不完。保持 false，让它们排队串行完成。
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TARGET_BIN: openwrt/bin/targets/x86/64
+  # 下载加速前缀；置空则只用 GitHub 直链
+  GH_PROXY: https://gh-proxy.com/
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: 查看机器配置
+        run: |
+         echo "警告⚠"
+         echo "分配的服务器性能有限，若选择的插件过多，务必注意CPU性能！"
+         echo -e "CPU性能排序: 7763 > 8370C > 8272CL > 8171M > E5-2673\n"
+         echo "--------------------------CPU信息--------------------------"
+         echo "CPU物理数量: $(cat /proc/cpuinfo | grep "physical id" | sort | uniq | wc -l)"
+         echo "CPU核心数量: $(nproc)"
+         echo -e "CPU型号信息:$(cat /proc/cpuinfo | grep -m1 name | awk -F: '{print $2}')\n"
+         echo "--------------------------内存信息--------------------------"
+         echo "已安装内存详细信息:"
+         echo -e "$(sudo lshw -short -C memory | grep GiB)\n"
+         echo "--------------------------硬盘信息--------------------------"
+         echo "硬盘数量: $(ls /dev/sd* | grep -v [1-9] | wc -l)" && df -hT
+
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 2048
+          temp-reserve-mb: 1024
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+
+      - name: Space cleanup & Timezone
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/powershell /usr/share/swift /usr/local/.ghcup /usr/lib/jvm /etc/mysql /etc/php || true
+          sudo docker image prune --all --force || true
+          sudo -E apt-get update
+          sudo -E apt-get -y purge azure-cli* docker* ghc* zulu* llvm* firefox google* dotnet* powershell* openjdk* mysql* php* mongodb* snap* || true
+          sudo -E apt-get -y install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gcc-multilib g++-multilib gettext genisoimage git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool llvm lrzsz msmtp ninja-build p7zip p7zip-full patch pkgconf python3 python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev scdoc
+          sudo -E timedatectl set-timezone "Asia/Shanghai"
+
+      - name: Clone source code
+        run: |
+          git clone --depth 1 https://github.com/coolsnowwolf/lede openwrt
+
+      # ---------- 版本推导（1/2）：编译前，读上游声明 ----------
+      - name: Detect upstream kernel version
+        id: ver
+        run: |
+          MK=openwrt/target/linux/x86/Makefile
+          if [ ! -f "$MK" ]; then
+            echo "::error title=源码结构变化::找不到 $MK，上游可能调整了内核版本定义位置"
+            exit 1
+          fi
+          DECLARED=$(sed -nE 's/^[[:space:]]*KERNEL_PATCHVER[[:space:]]*[:?]?=[[:space:]]*([0-9]+\.[0-9]+).*$/\1/p' "$MK" | sed -n '1p')
+          TESTING=$(sed -nE  's/^[[:space:]]*KERNEL_TESTING_PATCHVER[[:space:]]*[:?]?=[[:space:]]*([0-9]+\.[0-9]+).*$/\1/p' "$MK" | sed -n '1p')
+          echo "上游声明：稳定内核 = ${DECLARED:-未解析到} / 测试内核 = ${TESTING:-未解析到}"
+          if [ -z "$DECLARED" ]; then
+            echo "::error title=内核版本解析失败::未能从 $MK 解析出 KERNEL_PATCHVER"
+            exit 1
+          fi
+          echo "declared=$DECLARED" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------
+      # feeds：small 优先（用户要求「用 small 的源，它更新频繁」）
+      # ------------------------------------------------------------
+      # 为什么要插到**第 1 行**：scripts/feeds 的 lookup_src / lookup_package
+      # 都是 `foreach my $feed ($feed, @feeds)` 按 feeds.conf 的行序取第一个命中，
+      # 且 install_src 里有 `$installed{$name} and return 0` —— 同名源包只装一次。
+      # 也就是说 **谁排在前面谁赢**。把 small 插在第 1 行，small 里的
+      # xray-core / sing-box / chinadns-ng / geoview / ... 会天然盖过 packages 同名包，
+      # 于是 **完全不需要**旧版那句 `rm -rf feeds/packages/net/{xray*,v2ray*,sing*,...}`
+      # （那是不可逆破坏，而且会把整个 feed 目录删空、后续 install 才不得不重跑一遍）。
+      #
+      # small **没有**的包会自动回退到默认 feed（已实测）：
+      #   smartdns / haproxy / lyaml / unzip / dnsmasq / resolveip 全在 packages 或主仓库里，
+      #   所以这里只加 small 一行，其余保持上游默认。
+      #
+      # 另一层保险：末尾按 **包名** 反查真实来源，把版本打出来。
+      # 用户要的是"跟着 small 更新"，那就必须能从日志里确认 xray/sing-box 确实来自 small，
+      # 而不是被 packages 的同名包悄悄顶掉。
+      - name: Update feeds
+        working-directory: ./openwrt
+        run: |
+          set -euo pipefail
+
+          # small 插到首位（先删掉可能已存在的历史行，避免重复）
+          sed -i '/^src-git small /d' feeds.conf.default
+          sed -i '1i src-git small https://github.com/kenzok8/small' feeds.conf.default
+
+          echo '::group::feeds.conf.default 内容'
+          cat -n feeds.conf.default
+          echo '::endgroup::'
+
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          # ---- passwall 面板必须存在 ----
+          # 面板现在可能来自 small 或 luci，两边都要认。
+          echo '::group::检查 passwall 面板是否存在'
+          for p in feeds/small/luci-app-passwall     feeds/luci/applications/luci-app-passwall \
+                   feeds/small/luci-app-passwall2    feeds/luci/applications/luci-app-passwall2; do
+            if [ -d "$p" ]; then echo "OK   $p"; else echo "--   $p (不存在)"; fi
+          done
+          # 至少要有一个来源真的装上了
+          if [ ! -d package/feeds/small/luci-app-passwall ] \
+             && [ ! -d package/feeds/luci/luci-app-passwall ]; then
+            echo "::error title=passwall 面板缺失::small 与 luci 两个 feed 里都没有 luci-app-passwall"
+            exit 1
+          fi
+          if [ ! -d package/feeds/small/luci-app-passwall2 ] \
+             && [ ! -d package/feeds/luci/luci-app-passwall2 ]; then
+            echo "::error title=passwall2 面板缺失::small 与 luci 两个 feed 里都没有 luci-app-passwall2"
+            exit 1
+          fi
+          echo '::endgroup::'
+
+          # ---- 关键依赖必须齐备 ----
+          echo '::group::检查 passwall 依赖包'
+          MISSING2=0
+          for p in feeds/small/xray-core \
+                   feeds/small/sing-box \
+                   feeds/small/chinadns-ng \
+                   feeds/small/dns2socks \
+                   feeds/small/microsocks \
+                   feeds/small/tcping \
+                   feeds/small/geoview \
+                   feeds/packages/net/smartdns \
+                   feeds/packages/net/haproxy \
+                   feeds/packages/lang/lyaml \
+                   feeds/packages/utils/unzip \
+                   package/network/utils/resolveip \
+                   package/network/services/dnsmasq \
+                   package/network/utils/iproute2; do
+            if [ -d "$p" ]; then echo "OK   $p"; else echo "MISS $p"; MISSING2=1; fi
+          done
+          echo '::endgroup::'
+          if [ "$MISSING2" != "0" ]; then
+            echo "::error title=passwall 依赖缺失::上面标 MISS 的依赖包在本轮 feeds 中不存在"
+            exit 1
+          fi
+
+          # ---- 确认核心确实来自 small（而不是被 packages 顶掉）----
+          # 判断依据是 install_src 建出的符号链接指向哪个 feed 目录。
+          echo '::group::核心代理包的实际来源与版本'
+          for p in xray-core sing-box chinadns-ng geoview; do
+            if [ -e "package/feeds/small/$p" ]; then
+              src=$(readlink -f "package/feeds/small/$p" || echo "package/feeds/small/$p")
+              ver=$(sed -nE 's/^PKG_(UPSTREAM_)?VERSION:=[[:space:]]*//p' "$src/Makefile" 2>/dev/null | sed -n '1p')
+              echo "来源=small        $p = ${ver:-未取到}"
+            elif [ -e "package/feeds/packages/$p" ]; then
+              src=$(readlink -f "package/feeds/packages/$p" || echo "")
+              ver=$(sed -nE 's/^PKG_(UPSTREAM_)?VERSION:=[[:space:]]*//p' "$src/Makefile" 2>/dev/null | sed -n '1p')
+              echo "来源=packages     $p = ${ver:-未取到}  ← 未来自 small，请确认是否符合预期"
+            else
+              echo "来源=未知         $p"
+            fi
+          done
+          echo '::endgroup::'
+
+          # xray-core / sing-box 是上外网的实际执行体，必须来自 small（用户明确要求）
+          for p in xray-core sing-box; do
+            if [ ! -e "package/feeds/small/$p" ]; then
+              echo "::error title=核心未来自 small::$p 没被 small 覆盖，说明 small 排序或内容有问题"
+              exit 1
+            fi
+          done
+
+      - name: Generate configuration file
+        working-directory: ./openwrt
+        run: |
+          #
+          # ========================固件定制部分========================
+          #
+          cat >> .config <<'EOF'
+          CONFIG_TARGET_x86=y
+          CONFIG_TARGET_x86_64=y
+          # x86/64 只有一个设备 generic（target/linux/x86/image/64.mk: TARGET_DEVICES += generic），
+          # 对应符号就是 ..._DEVICE_generic；旧的 ..._Generic 是失效的 profile 拼法会被静默丢弃
+          CONFIG_TARGET_x86_64_DEVICE_generic=y
+          EOF
+
+          # ---------------- 代理面板（本固件的唯一目的） ----------------
+          # 注意：两套面板可以共存（包名不同、配置文件不同），但**运行时不要同时启用**，
+          # 否则两边会各自往 nftables 里写透明代理规则互相打架。默认都未启用，由用户二选一。
+          cat >> .config <<'EOF'
+          CONFIG_PACKAGE_luci-app-passwall=y
+          CONFIG_PACKAGE_luci-app-passwall2=y
+
+          # 透明代理走 nftables：lede 的 router profile 默认就是 firewall4，
+          # 两个 *_Nftables_Transparent_Proxy 的 default 本来就是
+          # 「default y if PACKAGE_firewall4」，这里显式写死，避免上游改默认值后翻车。
+          CONFIG_PACKAGE_luci-app-passwall_Nftables_Transparent_Proxy=y
+          CONFIG_PACKAGE_luci-app-passwall2_Nftables_Transparent_Proxy=y
+          # CONFIG_PACKAGE_luci-app-passwall_Iptables_Transparent_Proxy is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_Iptables_Transparent_Proxy is not set
+
+          # ---- passwall 内置核心（上外网的实际执行体）----
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SingBox=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Client=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Client=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Simple_Obfs=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Plugin=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_V2ray_Geodata=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_SmartDNS=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Geoview=y
+          CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Haproxy=y
+          # Hysteria / NaiveProxy / Shadow-TLS / Xray-Plugin / Shadowsocks-Rust-Server
+          # 上游默认 n，这里保持关闭：对应的上游包在不同 feed 里版本漂移较大，
+          # 关掉可以少一层依赖风险。需要时把对应 INCLUDE_* 置 y 即可。
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Hysteria is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_NaiveProxy is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadow_TLS is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Xray_Plugin is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_Shadowsocks_Rust_Server is not set
+          # CONFIG_PACKAGE_luci-app-passwall_INCLUDE_ShadowsocksR_Libev_Server is not set
+
+          # ---- passwall2 内置核心 ----
+          # Basic_Core 是三选一 choice；All = Xray + SingBox 一起装
+          CONFIG_PACKAGE_luci-app-passwall2_Basic_Core_All=y
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Client=y
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Client=y
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Simple_Obfs=y
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_V2ray_Plugin=y
+          CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Haproxy=y
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Server is not set
+          # CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_ShadowsocksR_Libev_Server is not set
+          EOF
+
+          # ---------------- 明确反选：与翻墙无关的功能 ----------------
+          # 用户清单：lucky/frps、ddns、upnp、openlist2、rtp2httpd、wol、netbird、miniupnpd
+          #
+          # ⚠️ ddns 这一项必须在**三个层面**一起反选，只关 luci-app-ddns 不够：
+          #   lede 的 include/target.mk 里 DEFAULT_PACKAGES.router 直接字面写了
+          #       ddns-scripts_aliyun ddns-scripts_dnspod luci-app-ddns
+          #   而这两个下划线变体定义在 **lede 主仓库 package/lean/** 下，各自的
+          #   DEPENDS:=+ddns-scripts，会把 ddns-scripts 与 ddns-scripts-services 一起拖进来。
+          #   实测（2026-12-05 首次编译）就是只关了 luci-app-ddns，结果 manifest 里
+          #   仍然出现 ddns-scripts / ddns-scripts-services → 守卫拦下，发布未执行。
+          cat >> .config <<'EOF'
+          # CONFIG_PACKAGE_luci-app-lucky is not set
+          # CONFIG_PACKAGE_luci-app-frps is not set
+          # CONFIG_PACKAGE_luci-app-frpc is not set
+          # CONFIG_PACKAGE_luci-app-ddns is not set
+          # CONFIG_PACKAGE_ddns-scripts is not set
+          # CONFIG_PACKAGE_ddns-scripts-services is not set
+          # CONFIG_PACKAGE_ddns-scripts_aliyun is not set
+          # CONFIG_PACKAGE_ddns-scripts_dnspod is not set
+          # CONFIG_PACKAGE_ddns-scripts-utils is not set
+          # CONFIG_PACKAGE_luci-app-upnp is not set
+          # CONFIG_PACKAGE_luci-app-openlist2 is not set
+          # CONFIG_PACKAGE_luci-app-rtp2httpd is not set
+          # CONFIG_PACKAGE_luci-app-wol is not set
+          # CONFIG_PACKAGE_luci-app-netbird is not set
+          # CONFIG_PACKAGE_netbird is not set
+          # CONFIG_PACKAGE_miniupnpd is not set
+          # CONFIG_PACKAGE_miniupnpd-nftables is not set
+          # CONFIG_PACKAGE_miniupnpd-iptables is not set
+          # 旧配置里遗留的、与本固件目的无关的项一并关掉
+          # CONFIG_PACKAGE_luci-app-ssr-plus is not set
+          # CONFIG_PACKAGE_luci-app-openclash is not set
+          # CONFIG_PACKAGE_luci-app-mosdns is not set
+          # CONFIG_PACKAGE_mosdns is not set
+          # CONFIG_PACKAGE_luci-app-alist is not set
+          # CONFIG_PACKAGE_luci-app-openlist is not set
+          EOF
+
+          # ---------------- 保留的运维/基础包 ----------------
+          cat >> .config <<'EOF'
+          CONFIG_PACKAGE_nano=y
+          # VMware 虚机里跑，保留 open-vm-tools（12.0.0）。
+          # 它实际负责三件事：时间同步（vmtoolsd 调 VMware 宿主时钟）、
+          # 内存气球（宿主按需回收 guest 内存）、优雅关机/重启（避免硬断电丢 overlay 写入）。
+          #
+          # ⚠️ 网卡 vmxnet3 **不靠** 这个包，别再写成"网卡靠它"：
+          # vmxnet3 由内核模块 kmod-vmxnet3 提供（manifest 里独立存在，
+          # 随 target 内核 6.18.66 一起编出）。open-vm-tools 与网卡驱动无关。
+          #
+          # 这份固件定位是"纯科学上网"，但 open-vm-tools 属于跑虚机的必需件，
+          # 不是可选的运维花活，故与另一份工作流一样保留。
+          CONFIG_PACKAGE_open-vm-tools=y
+          CONFIG_PACKAGE_iperf3=y
+          CONFIG_PACKAGE_iftop=y
+          CONFIG_PACKAGE_tcpdump=y
+          CONFIG_PACKAGE_pv=y
+          CONFIG_PACKAGE_wireguard-tools=y
+          CONFIG_PACKAGE_luci-proto-wireguard=y
+          CONFIG_PACKAGE_luci-app-wireguard=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          EOF
+
+          # ---------------- 镜像格式 / 引导方式 / 分区尺寸 ----------------
+          # 1) 必须关掉 TARGET_IMAGES_GZIP（源码里 default y），否则产出 .img.gz，
+          #    后面再 xz 就成了"gzip 套 xz"的双重压缩，文件名 .img.xz 撒谎
+          # 2) GRUB_IMAGES 默认 n，不显式打开就没有传统 BIOS 版 combined.img
+          # 3) 分区尺寸显式锁定，免得上游改默认值后体积漂移
+          cat >> .config <<'EOF'
+          # CONFIG_TARGET_IMAGES_GZIP is not set
+          # CONFIG_TARGET_IMAGES_KERNEL is not set
+          # CONFIG_TARGET_ROOTFS_INITRAMFS is not set
+          # CONFIG_VMDK_IMAGES is not set
+          CONFIG_GRUB_IMAGES=y
+          CONFIG_GRUB_EFI_IMAGES=y
+          CONFIG_TARGET_KERNEL_PARTSIZE=64
+          CONFIG_TARGET_ROOTFS_PARTSIZE=448
+          EOF
+
+          # ---- 内核系列锁定：跟随上游稳定版 ----
+          # 依据 target/linux/x86/Makefile：KERNEL_PATCHVER=稳定版 / KERNEL_TESTING_PATCHVER=测试版；
+          # include/kernel-version.mk 里 CONFIG_TESTING_KERNEL 一置位就会切到测试版。
+          # 所以"跟随上游默认"的做法就是确保它未被置位 —— 这里不含任何版本号。
+          sed -i -e '/^CONFIG_TESTING_KERNEL=/d' \
+                 -e '/^# CONFIG_TESTING_KERNEL is not set$/d' \
+                 -e '/^CONFIG_HAS_TESTING_KERNEL=/d' \
+                 -e '/^# CONFIG_HAS_TESTING_KERNEL is not set$/d' .config
+          cat >> .config <<'EOF'
+          # CONFIG_HAS_TESTING_KERNEL is not set
+          # CONFIG_TESTING_KERNEL is not set
+          EOF
+          #
+          # ========================固件定制部分结束========================
+          #
+          make defconfig
+
+          echo '::group::关键开关回显'
+          grep -E '^CONFIG_(TARGET_x86_64_DEVICE_generic|GRUB_IMAGES|GRUB_EFI_IMAGES|TARGET_KERNEL_PARTSIZE|TARGET_ROOTFS_PARTSIZE)=' .config || true
+          grep -E '^CONFIG_PACKAGE_(luci-app-passwall|luci-app-passwall2|open-vm-tools)=' .config || true
+          echo '::endgroup::'
+
+          # ---------- 编译前拦截：全部按「目标符号是否为 y」判断 ----------
+          # 判据必须查"目标符号是否为 y"，不能查"反选行是否存在"——
+          # 反选行是我们自己写进去的，永远存在，查它等于自欺欺人。
+          #
+          # 这里**不在第一个错误就退出**：单次编译要 2 小时，若一次只报一个问题，
+          # 就要来回好几轮才能修完。改为把所有问题都记下来、最后一次性全部输出。
+          # 用 ERRS 计数 + 累积文本，末尾统一 exit 1。
+          ERRS=0
+          err() {
+            ERRS=$((ERRS + 1))
+            echo "::error title=$1::$2"
+          }
+
+          grep -qE '^CONFIG_TESTING_KERNEL=y' .config \
+            && err 内核配置错误 "CONFIG_TESTING_KERNEL 被置位，内核会切到上游测试版"
+
+          grep -qE '^CONFIG_TARGET_IMAGES_GZIP=y' .config \
+            && err 镜像格式错误 "TARGET_IMAGES_GZIP 仍是 y，镜像会是 .img.gz 导致双重压缩"
+
+          grep -qE '^CONFIG_TARGET_x86_64_DEVICE_generic=y' .config \
+            || err 设备符号缺失 "CONFIG_TARGET_x86_64_DEVICE_generic 未置位"
+
+          # 面板本体必须在
+          for s in luci-app-passwall luci-app-passwall2; do
+            grep -qE "^CONFIG_PACKAGE_${s}=y" .config || err 代理面板未启用 "CONFIG_PACKAGE_${s} 不是 y"
+          done
+
+          # 透明代理必须走 nftables（lede 默认 firewall4，iptables 分支此时不可用）
+          for s in luci-app-passwall luci-app-passwall2; do
+            grep -qE "^CONFIG_PACKAGE_${s}_Nftables_Transparent_Proxy=y" .config \
+              || err 透明代理未开启 "CONFIG_PACKAGE_${s}_Nftables_Transparent_Proxy 不是 y"
+          done
+
+          # 实际执行体必须有：xray 与 sing-box 至少各一个来源
+          grep -qE '^CONFIG_PACKAGE_xray-core=y' .config || err 代理核心缺失 "xray-core 未置位"
+          grep -qE '^CONFIG_PACKAGE_sing-box=y' .config || err 代理核心缺失 "sing-box 未置位"
+
+          # 用户要求删掉的东西，必须真的不在固件里。
+          # 这一步防的是「我们反选了，但别的包通过 select/depends 又把它拉回 y」——
+          # kconfig 的 select 优先级高于用户的 is not set，只有编译前回查才能发现。
+          # ddns-scripts* 三个必须查：DEFAULT_PACKAGES.router 显式带了
+          # ddns-scripts_aliyun / ddns-scripts_dnspod，它们 DEPENDS:=+ddns-scripts。
+          for s in luci-app-lucky luci-app-frps luci-app-frpc luci-app-ddns \
+                   ddns-scripts ddns-scripts-services \
+                   ddns-scripts_aliyun ddns-scripts_dnspod \
+                   luci-app-upnp luci-app-openlist2 luci-app-rtp2httpd luci-app-wol \
+                   luci-app-netbird netbird miniupnpd-nftables miniupnpd-iptables; do
+            grep -qE "^CONFIG_PACKAGE_${s}=y" .config \
+              && err 已要求删除的包仍被启用 "CONFIG_PACKAGE_${s}=y —— 大概率被依赖链 select 拉回来了"
+          done
+
+          if [ "$ERRS" -ne 0 ]; then
+            echo "::error title=编译前守卫失败::共 $ERRS 项未通过，见上方各条 error"
+            exit 1
+          fi
+          echo "全部编译前守卫通过"
+
+      - name: Compile the firmware
+        working-directory: ./openwrt
+        run: |
+          make download -j8
+          make -j$(nproc) || make -j1 V=s
+
+      # ---------- 版本推导（2/2）：编译后，读真实产物并交叉校验 ----------
+      - name: Verify kernel version
+        id: kernel
+        run: |
+          set -euo pipefail
+          FULL=$(find "$TARGET_BIN/packages" -maxdepth 1 -name 'kernel_*.ipk' -printf '%f\n' \
+                 | sort | sed -n '1p' | sed -E 's/^kernel_([0-9]+\.[0-9]+\.[0-9]+)-.*$/\1/')
+          if [ -z "$FULL" ]; then
+            echo "::error title=内核版本读取失败::未在 $TARGET_BIN/packages 找到 kernel_*.ipk"
+            exit 1
+          fi
+          case "$FULL" in
+            *.*.*) SERIES="${FULL%.*}" ;;
+            *)     SERIES="$FULL" ;;
+          esac
+          DECLARED="${{ steps.ver.outputs.declared }}"
+          echo "上游声明内核=$DECLARED / 实际编译内核=$FULL / 系列=$SERIES"
+          if [ "$DECLARED" != "$SERIES" ]; then
+            echo "::error title=内核与上游声明不一致::上游 KERNEL_PATCHVER=$DECLARED，实际产出 $FULL"
+            exit 1
+          fi
+          {
+            echo "full=$FULL"
+            echo "series=$SERIES"
+          } >> "$GITHUB_OUTPUT"
+
+      # ============================================================
+      # 产物分拣
+      #   bin/targets/x86/64 顶层才是固件镜像；
+      #   packages/ 子目录是该目标的 opkg 软件源（不属于固件产物）
+      # ============================================================
+      - name: Prepare artifact
+        run: |
+          set -euo pipefail
+
+          # ---- 只保留哪种镜像，改这一行即可 ----
+          # 该通配符同时命中两种整盘镜像：
+          #   openwrt-x86-64-generic-squashfs-combined.img       ← 传统 BIOS 引导
+          #   openwrt-x86-64-generic-squashfs-combined-efi.img   ← UEFI 引导
+          FW_NAME_1='*-combined*.img'
+          FW_NAME_2='*-combined*.img.gz'
+
+          rm -rf ./artifact
+          mkdir -p ./artifact/firmware ./artifact/package ./artifact/buildinfo
+
+          echo '::group::1/3 buildinfo'
+          find "$TARGET_BIN" -maxdepth 1 -type f \
+            \( -name '*.buildinfo' -o -name '*.manifest' \) \
+            -exec cp -f -t ./artifact/buildinfo/ {} +
+          ls -1 ./artifact/buildinfo
+          echo '::endgroup::'
+
+          # 从真实产物清单里核对代理面板确实被打包进去了。
+          # 前面的守卫查的是 .config，这里查的是 .manifest —— 只有后者能证明
+          # 包真的被编出来并装进了 rootfs。
+          #
+          # 同样**不在第一个错误就退出**：一次编译 2 小时，逐个报错要来回好几轮。
+          # 全部收集完再统一 exit 1。
+          echo '::group::核对产物内的代理组件'
+          MAN=$(find ./artifact/buildinfo -maxdepth 1 -name '*.manifest' | sed -n '1p')
+          if [ -z "$MAN" ]; then
+            echo '::warning title=没有 manifest::无法核对代理组件是否真的进了固件'
+          else
+            grep -E '^(luci-app-passwall|luci-app-passwall2|xray-core|sing-box|chinadns-ng|dns2socks|microsocks|geoview|smartdns)[[:space:]]' "$MAN" || true
+
+            MERRS=0
+            merr() { MERRS=$((MERRS + 1)); echo "::error title=$1::$2"; }
+
+            # 必须存在的代理组件
+            for s in luci-app-passwall luci-app-passwall2 xray-core sing-box; do
+              grep -qE "^${s}[[:space:]]" "$MAN" \
+                || merr 固件缺少代理组件 "manifest 里没有 $s，这个固件上不了外网"
+            done
+
+            # 反过来确认该删的确实没进来。
+            # 这里三个坑，都是实测踩出来的：
+            #  1) miniupnpd 在固件里的真实包名是 miniupnpd-nftables / miniupnpd-iptables，
+            #     基线名 miniupnpd 本身并不出现；
+            #  2) 这些名字后面紧跟的是 "-"，不是空格；
+            #  3) ddns 系列是下划线命名（ddns-scripts_aliyun / ddns-scripts_dnspod），
+            #     它们定义在 lede 主仓库 package/lean/ 下，且被 DEFAULT_PACKAGES.router
+            #     字面默认启用 —— 只反选 luci-app-ddns 会漏掉，实测就栽在这里。
+            # 所以匹配必须是 "<前缀> + (空格|连字符|下划线) 或 行尾"。
+            # 同时把「本体包」一起查：只查 luci-app-* 会漏掉真正占空间的二进制本体。
+            # ⚠️ 这里的 `|| true` 是必须的，不是保险，是修 bug：
+            # 本步骤开头有 `set -euo pipefail`。若某个包**确实没进固件**（这正是我们
+            # 想要的结果），grep 找不到就返回 1；pipefail 让整条管道返回 1；于是
+            # `hit=$(...)` 这条赋值语句返回 1 → set -e 立刻终止整个脚本。
+            # 症状极隐蔽：一个字节都不输出、没有任何 ::error 注解，CI 只显示
+            # "Process completed with exit code 1"，看起来像环境问题。
+            # 2026-12-05 就是这么栽的：ddns 已反选干净 → 查 luci-app-lucky 时 grep 返 1
+            # → 脚本静默死掉 → 明明产物完全合规却发布失败。
+            # 用 `|| true` 把管道整体退出码强行归 0，让后面的 [ -n "$hit" ] 判断照常工作。
+            check_absent() {
+              local pat="$1" label="$2" hit
+              hit=$(grep -E "^${pat}([[:space:]_-]|\$)" "$MAN" | sed 's/ - .*//' | tr '\n' ' ' || true)
+              if [ -n "$hit" ]; then
+                merr 多余组件混入固件 "manifest 里出现了 ${label}：${hit}——应被反选掉"
+              fi
+            }
+
+            # 面板本体
+            for s in luci-app-lucky luci-app-frps luci-app-frpc luci-app-ddns \
+                     luci-app-upnp luci-app-openlist2 luci-app-rtp2httpd luci-app-wol \
+                     luci-app-netbird; do
+              check_absent "$s" "$s"
+            done
+
+            # 被面板拉进来的二进制本体与 ddns 全家
+            for s in lucky frps frpc ddns-scripts openlist2 rtp2httpd etherwake netbird miniupnpd; do
+              check_absent "$s" "$s (含其后缀/下划线变体)"
+            done
+
+            # 语言包残留（luci-i18n-lucky-zh-cn 之类，前缀匹配会漏，单独查）
+            for s in luci-i18n-lucky luci-i18n-frps luci-i18n-ddns luci-i18n-upnp \
+                     luci-i18n-openlist2 luci-i18n-rtp2httpd luci-i18n-wol luci-i18n-netbird; do
+              check_absent "$s" "$s-* 语言包"
+            done
+
+            if [ "$MERRS" -ne 0 ]; then
+              echo "::error title=产物核对失败::共 $MERRS 项不符，见上方各条 error"
+              exit 1
+            fi
+            echo '产物核对通过'
+          fi
+          echo '::endgroup::'
+
+          echo '::group::2/3 package'
+          find openwrt/bin/packages -type f -name '*.ipk' \
+            -exec cp -f -t ./artifact/package/ {} +
+          echo "package 数量: $(find ./artifact/package -type f | wc -l)"
+          echo '::endgroup::'
+
+          echo '::group::3/3 firmware'
+          find "$TARGET_BIN" -maxdepth 1 -type f \
+            \( -name "$FW_NAME_1" -o -name "$FW_NAME_2" \) \
+            ! -name 'Packages*' ! -name 'profiles.json' ! -name 'sha256sums' ! -name '*.ipk' \
+            -exec cp -f -t ./artifact/firmware/ {} +
+          ls -lh ./artifact/firmware
+          if ! ls ./artifact/firmware/*-combined.img >/dev/null 2>&1; then
+            echo '::warning title=缺少 BIOS 版镜像::未找到 *-combined.img，请检查 CONFIG_GRUB_IMAGES 是否生效'
+          fi
+          echo '::endgroup::'
+
+          if [ -z "$(ls -A ./artifact/firmware)" ]; then
+            echo '::error title=firmware artifact empty::固件镜像收集为空，请检查 TARGET_BIN 路径与镜像开关'
+            exit 1
+          fi
+
+      - name: Deliver buildinfo
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenWrt_buildinfo_passwall_${{ steps.kernel.outputs.full }}
+          path: ./artifact/buildinfo/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Deliver package
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenWrt_package_passwall_${{ steps.kernel.outputs.full }}
+          path: ./artifact/package/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Deliver firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenWrt_firmware_passwall_${{ steps.kernel.outputs.full }}
+          path: ./artifact/firmware/
+          if-no-files-found: error
+          retention-days: 7
+
+      # ============================================================
+      # Release 打包：文件名里带真实内核版本
+      # ============================================================
+      - name: Pack release assets
+        id: pack
+        run: |
+          set -euo pipefail
+          FULL="${{ steps.kernel.outputs.full }}"
+          OUT=./artifact/release_upload
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          # 产物名前缀带 passwall 标识：与另一份 open-vm-tools 工作流的
+          # openwrt-<内核>-x86-64-bios.img.xz 彻底区分，两份并存时
+          # 即使误传到同一 Tag 也不会同名覆盖。
+          PREFIX="openwrt-${FULL}-x86-64-passwall"
+
+          # 找不到镜像必须报错。旧写法用 [ -n "$FW" ] 判断，
+          # 缺镜像时会静默跳过，最终 Release 里只剩一个 packages 包而流水线还是绿的。
+          pack() {
+            local glob="$1" name="$2" desc="$3" f
+            f=$(find "$TARGET_BIN" -maxdepth 1 -type f -name "$glob" | sort | sed -n '1p')
+            if [ -z "$f" ]; then
+              echo "::error title=缺少镜像[$desc]::未在 $TARGET_BIN 找到 $glob。若已开启 TARGET_IMAGES_GZIP，产物会是 .img.gz，请先关掉它"
+              return 1
+            fi
+            echo "压缩【$desc】<- $f"
+            xz -9 -c "$f" > "$OUT/$name"
+          }
+
+          pack '*-combined.img'     "$PREFIX-bios.img.xz" '传统 BIOS 版 combined.img'
+          pack '*-combined-efi.img' "$PREFIX-efi.img.xz"  'UEFI 版 combined-efi.img'
+
+          echo "打包 opkg 软件源"
+          PKG="packages-${FULL}-x86.tar.xz"
+          tar -cJf "$OUT/$PKG" -C openwrt/bin/packages/ .
+
+          echo "生成校验和"
+          ( cd "$OUT" && sha256sum *.xz > sha256sums.txt )
+
+          echo "fw_bios=${PREFIX}-bios.img.xz" >> "$GITHUB_OUTPUT"
+          echo "fw_efi=${PREFIX}-efi.img.xz"   >> "$GITHUB_OUTPUT"
+          echo "fw_pkg=${PKG}"                 >> "$GITHUB_OUTPUT"
+
+          echo '::group::release 产物'
+          ls -lh "$OUT"
+          echo '::endgroup::'
+
+      - name: Collect Release Info
+        id: info
+        run: |
+          echo "date=$(date +'%Y-%m-%d %H:%M')" >> "$GITHUB_OUTPUT"
+          # Tag 必须与另一份工作流（OpenWrt_open-vm-tools_x86-64.yml）**区分开**。
+          # 两份长期并存，若都用 v<series>-Latest 会踩两处：
+          #   1) svenstaro/upload-release-action 的 overwrite:true 会互相覆盖同名资产；
+          #   2) 各自的 Prune stale assets 会把对方的资产当成"历史残留"删掉。
+          # 结果就是两份工作流互相把对方的产物删光。后缀 -Passwall 用来隔离。
+          TAG="v${{ steps.kernel.outputs.series }}-Passwall"
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "url_bios=${BASE}/${{ steps.pack.outputs.fw_bios }}" >> "$GITHUB_OUTPUT"
+          echo "url_efi=${BASE}/${{ steps.pack.outputs.fw_efi }}"   >> "$GITHUB_OUTPUT"
+          echo "url_pkg=${BASE}/${{ steps.pack.outputs.fw_pkg }}"   >> "$GITHUB_OUTPUT"
+          echo "proxy_bios=${GH_PROXY}${BASE}/${{ steps.pack.outputs.fw_bios }}" >> "$GITHUB_OUTPUT"
+          echo "proxy_efi=${GH_PROXY}${BASE}/${{ steps.pack.outputs.fw_efi }}"   >> "$GITHUB_OUTPUT"
+          echo "proxy_pkg=${GH_PROXY}${BASE}/${{ steps.pack.outputs.fw_pkg }}"   >> "$GITHUB_OUTPUT"
+
+      - name: Upload to Release
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: ./artifact/release_upload/*
+          tag: ${{ steps.info.outputs.tag }}
+          release_name: "OpenWrt x86-64 PassWall [Linux ${{ steps.kernel.outputs.full }}] - ${{ steps.info.outputs.date }}"
+          overwrite: true
+          file_glob: true
+          body: |
+            ## 🚀 OpenWrt x86-64 · 纯科学上网版（内核 `${{ steps.kernel.outputs.full }}`）
+
+            - **用途**: 只做科学上网。**不含** lucky / frps / ddns / upnp / openlist2 /
+              rtp2httpd / wol / netbird / miniupnpd。
+            - **代理面板**: `luci-app-passwall` + `luci-app-passwall2`
+            - **依赖源**: `kenzok8/small`（优先，更新频繁）+ 上游默认 feeds 兜底
+            - **内置核心**: `xray-core`、`sing-box`、`shadowsocks-rust`、
+              `shadowsocksr-libev`、`simple-obfs`、`v2ray-plugin`
+              （实际版本见 Actions 日志「核心代理包的实际来源与版本」）
+            - **透明代理**: nftables（适配 lede 默认的 firewall4）
+            - **内核**: `${{ steps.kernel.outputs.full }}`（上游稳定版，系列 `${{ steps.kernel.outputs.series }}`）
+            - **架构**: `x86-64` generic
+            - **构建时间**: `${{ steps.info.outputs.date }}`
+            - **构建产物**: [Actions Artifacts](https://github.com/${{ github.repository }}/actions)
+            - **与另一版的关系**: 本 Release 的 Tag 是 `v...-Passwall`，
+              与 open-vm-tools 版的 `v...-Latest` **完全独立**，互不覆盖。
+
+            ### 下载
+
+            | 类别 | 文件 | 直链 | 加速 |
+            | --- | --- | --- | --- |
+            | 传统 BIOS | `${{ steps.pack.outputs.fw_bios }}` | [下载](${{ steps.info.outputs.url_bios }}) | [加速](${{ steps.info.outputs.proxy_bios }}) |
+            | UEFI | `${{ steps.pack.outputs.fw_efi }}` | [下载](${{ steps.info.outputs.url_efi }}) | [加速](${{ steps.info.outputs.proxy_efi }}) |
+            | opkg 软件源 | `${{ steps.pack.outputs.fw_pkg }}` | [下载](${{ steps.info.outputs.url_pkg }}) | [加速](${{ steps.info.outputs.proxy_pkg }}) |
+
+            ### ⚠️ 重要提示
+
+            1. **两套面板不要同时启用**。`passwall` 与 `passwall2` 会各自往 nftables 写
+               透明代理规则，同时开会互相覆盖、表现为"时通时不通"。装两个是为了让你
+               二选一换着试，**默认都是关闭状态**，进 LuCI 后只启用其中一个。
+            2. **镜像刷写**：先 `xz -d 文件名.img.xz` 得到 `.img`，再按虚机的引导方式选对应镜像写盘。
+               BIOS 引导的虚机用 `bios` 版，开启了 EFI 的用 `efi` 版，选错开不了机。
+            3. **软件源**：`packages-*.tar.xz` 解压后可作为本地 opkg 源使用。
+            4. 全部资产的校验值见 `sha256sums.txt`。
+
+      # 资产名带版本号，不做清理会在同一 Tag 下越堆越多（每次约 580MB）
+      - name: Prune stale assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          TAG="${{ steps.info.outputs.tag }}"
+          HAVEFILE=$(mktemp)
+          KEEPFILE=$(mktemp)
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' > "$HAVEFILE" 2>/dev/null; then
+            echo "Release $TAG 不存在，跳过清理"
+            exit 0
+          fi
+          ls -1 ./artifact/release_upload > "$KEEPFILE"
+          while IFS= read -r n; do
+            [ -z "$n" ] && continue
+            if grep -qxF "$n" "$KEEPFILE"; then continue; fi
+            echo "清理历史资产: $n"
+            gh release delete-asset "$TAG" "$n" --repo "$GITHUB_REPOSITORY" --yes || true
+          done < "$HAVEFILE"
