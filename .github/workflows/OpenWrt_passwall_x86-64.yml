@@ -529,9 +529,18 @@ jobs:
             #     字面默认启用 —— 只反选 luci-app-ddns 会漏掉，实测就栽在这里。
             # 所以匹配必须是 "<前缀> + (空格|连字符|下划线) 或 行尾"。
             # 同时把「本体包」一起查：只查 luci-app-* 会漏掉真正占空间的二进制本体。
+            # ⚠️ 这里的 `|| true` 是必须的，不是保险，是修 bug：
+            # 本步骤开头有 `set -euo pipefail`。若某个包**确实没进固件**（这正是我们
+            # 想要的结果），grep 找不到就返回 1；pipefail 让整条管道返回 1；于是
+            # `hit=$(...)` 这条赋值语句返回 1 → set -e 立刻终止整个脚本。
+            # 症状极隐蔽：一个字节都不输出、没有任何 ::error 注解，CI 只显示
+            # "Process completed with exit code 1"，看起来像环境问题。
+            # 2026-12-05 就是这么栽的：ddns 已反选干净 → 查 luci-app-lucky 时 grep 返 1
+            # → 脚本静默死掉 → 明明产物完全合规却发布失败。
+            # 用 `|| true` 把管道整体退出码强行归 0，让后面的 [ -n "$hit" ] 判断照常工作。
             check_absent() {
               local pat="$1" label="$2" hit
-              hit=$(grep -E "^${pat}([[:space:]_-]|\$)" "$MAN" | sed 's/ - .*//' | tr '\n' ' ')
+              hit=$(grep -E "^${pat}([[:space:]_-]|\$)" "$MAN" | sed 's/ - .*//' | tr '\n' ' ' || true)
               if [ -n "$hit" ]; then
                 merr 多余组件混入固件 "manifest 里出现了 ${label}：${hit}——应被反选掉"
               fi
